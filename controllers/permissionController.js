@@ -1,4 +1,6 @@
 const { db } = require('../config/db');
+const { recordActivity } = require('../utils/activityLogger');
+const { createNotification, createNotificationsForUsers } = require('../utils/notificationUtils');
 
 // 权限编码定义
 const PERMISSION_CODES = {
@@ -71,10 +73,10 @@ const checkUserHasPermission = async (userId, permissionCode) => {
   return result !== undefined;
 };
 
-// 检查用户是否有待审批的申请
+// 检查用户是否有待审批的申请（未过期的）
 const checkPendingApplication = async (userId, permissionCode) => {
   const result = await get(
-    'SELECT id FROM permission_applications WHERE applicant_id = ? AND permission_code = ? AND status = ?',
+    'SELECT id FROM permission_applications WHERE applicant_id = ? AND permission_code = ? AND status = ? AND datetime(expires_at) >= datetime("now")',
     [userId, permissionCode, 'pending']
   );
   return result !== undefined;
@@ -84,7 +86,7 @@ const checkPendingApplication = async (userId, permissionCode) => {
 const expireOldApplications = async () => {
   try {
     await run(
-      `UPDATE permission_applications SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE status = 'pending' AND expires_at < datetime('now')`,
+      `UPDATE permission_applications SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE status = 'pending' AND datetime(expires_at) < datetime('now')`,
       []
     );
   } catch (error) {
@@ -135,6 +137,25 @@ const applyPermission = async (req, res) => {
       [applicantId, permission_code, 'pending', expiresAt]
     );
 
+    recordActivity(req, {
+      userId: applicantId,
+      action: '申请了权限',
+      type: 'audit',
+      targetName: PERMISSION_CODES[permission_code].name
+    });
+
+    const developers = await query('SELECT id FROM users WHERE role = ?', ['developer']);
+    const developerIds = developers.map(d => d.id);
+    
+    if (developerIds.length > 0) {
+      createNotificationsForUsers(developerIds, {
+        type: 'task',
+        title: '您有新的任务待处理',
+        relatedId: result.insertId,
+        relatedType: 'permission_application'
+      });
+    }
+
     res.status(201).json({
       success: true,
       message: '申请已提交',
@@ -155,7 +176,7 @@ const manageApplications = async (req, res) => {
       return res.status(500).json({ error: '数据库连接失败，请稍后重试' });
     }
 
-    const { type, page = 1, page_size = 10, status, application_id, reject_reason } = req.body;
+    const { type, page = 1, page_size = 12, status, application_id, reject_reason } = req.body;
     const currentUserId = req.user.id;
     const currentUserRole = req.user.role;
 
@@ -191,9 +212,9 @@ const manageApplications = async (req, res) => {
             pa.status,
             pa.approver_id,
             pa.reject_reason,
-            pa.expires_at,
-            pa.created_at,
-            pa.updated_at,
+            strftime('%Y-%m-%d %H:%M:%S', pa.expires_at, 'localtime') as expires_at,
+            strftime('%Y-%m-%d %H:%M:%S', pa.created_at, 'localtime') as created_at,
+            strftime('%Y-%m-%d %H:%M:%S', pa.updated_at, 'localtime') as updated_at,
             u1.username as applicant_name,
             u2.username as approver_name
           FROM permission_applications pa
@@ -242,6 +263,13 @@ const manageApplications = async (req, res) => {
           ['cancelled', application_id]
         );
 
+        recordActivity(req, {
+          userId: req.user.id,
+          action: '取消了权限申请',
+          type: 'audit',
+          targetName: application.permission_code
+        });
+
         res.status(200).json({ message: '申请已取消' });
         break;
       }
@@ -284,6 +312,22 @@ const manageApplications = async (req, res) => {
           [application.applicant_id, application.permission_code, currentUserId]
         );
 
+        recordActivity(req, {
+          userId: req.user.id,
+          action: '通过了权限申请',
+          type: 'audit',
+          targetName: application.permission_code
+        });
+
+        const permissionName = PERMISSION_CODES[application.permission_code]?.name || application.permission_code;
+        createNotification({
+          userId: application.applicant_id,
+          type: 'system',
+          title: `您的${permissionName}权限申请已被通过`,
+          relatedId: application_id,
+          relatedType: 'permission_application'
+        });
+
         res.status(200).json({ message: '审批通过，权限已授予' });
         break;
       }
@@ -313,6 +357,25 @@ const manageApplications = async (req, res) => {
           'UPDATE permission_applications SET status = ?, approver_id = ?, reject_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
           ['rejected', currentUserId, reject_reason || '', application_id]
         );
+
+        recordActivity(req, {
+          userId: req.user.id,
+          action: '驳回了权限申请',
+          type: 'audit',
+          targetName: application.permission_code
+        });
+
+        const permissionName = PERMISSION_CODES[application.permission_code]?.name || application.permission_code;
+        const rejectTitle = reject_reason
+          ? `您的${permissionName}权限申请已被驳回，原因：${reject_reason}`
+          : `您的${permissionName}权限申请已被驳回`;
+        createNotification({
+          userId: application.applicant_id,
+          type: 'system',
+          title: rejectTitle,
+          relatedId: application_id,
+          relatedType: 'permission_application'
+        });
 
         res.status(200).json({ message: '申请已驳回' });
         break;
@@ -488,6 +551,13 @@ const grantPermission = async (req, res) => {
         [user_id, code]
       );
     }
+
+    recordActivity(req, {
+      userId: req.user.id,
+      action: '配置了用户权限',
+      type: 'data',
+      targetName: targetUser.username
+    });
 
     res.status(200).json({ message: '权限配置成功' });
   } catch (error) {

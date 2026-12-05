@@ -4,7 +4,11 @@ const {
   getAllNavigations, 
   createNavigation, 
   updateNavigation, 
-  deleteNavigation 
+  deleteNavigation,
+  getNavigationMenu,
+  addNavigationMenu,
+  removeNavigationMenu,
+  updateNavigationMenuSort
 } = require('../controllers/navigationController');
 const { authenticateToken } = require('../middleware/auth');
 const { requireNavManagePermission } = require('../middleware/admin');
@@ -20,5 +24,13 @@ router.post('/navigation', authenticateToken, requireNavManagePermission, create
 router.put('/navigation/:id', authenticateToken, requireNavManagePermission, updateNavigation);
 
 router.delete('/navigation/:id', authenticateToken, requireNavManagePermission, deleteNavigation);
+
+router.get('/navigation/menu', authenticateToken, getNavigationMenu);
+
+router.post('/navigation/menu', authenticateToken, requireNavManagePermission, addNavigationMenu);
+
+router.delete('/navigation/menu/:id', authenticateToken, requireNavManagePermission, removeNavigationMenu);
+
+router.put('/navigation/menu/:id/sort', authenticateToken, requireNavManagePermission, updateNavigationMenuSort);
 
 module.exports = router;
