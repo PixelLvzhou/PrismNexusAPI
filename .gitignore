@@ -18,6 +18,7 @@ prism.db
 
 # 备份文件
 backup_*
+backups/
 
 # 依赖目录
 node_modules/

@@ -211,15 +211,23 @@ pm2 logs prism-nexus-backend --lines 50
    - 使用强密码和复杂的JWT密钥
    - 定期更新系统和依赖包
 
-2. **数据备份**：
-   - 定期备份 `database.db` 文件
-   - 可以使用crontab设置自动备份
+2. **数据持久化与备份**：
+   - `database.db` 和 `uploads/` 必须在持久化目录，发版时不要覆盖
+   - 聊天图片以相对路径 `/uploads/xxx` 存储，前端 Nginx 需把 `/uploads/` 反向代理到后端（或由同一 Nginx 转发）
+   - 每日备份数据库：`0 3 * * * cd /var/www/prism-nexus-api && node scripts/backup.js >> logs/backup.log 2>&1`（默认保留最近 7 份，可用 `BACKUP_KEEP` 调整）
+   - `uploads/` 建议用 `rsync` 同步到其他磁盘或对象存储，不要只留单机一份
 
-3. **性能优化**：
+3. **存储监控**：
+   - 定期执行 `node scripts/check-storage.js`（或 `npm run check:storage`），检查数据库、uploads、备份目录大小和磁盘剩余
+   - 建议 crontab 每小时执行一次，输出 `[CRITICAL]` 时接入告警（阈值可用 `STORAGE_WARN_MB`、`STORAGE_CRITICAL_MB`、`DB_WARN_MB`、`DB_CRITICAL_MB`、`DISK_FREE_WARN_GB` 调整）
+   - 服务端每天自动清理超过 7 天且未被任何消息/头像引用的上传文件
+
+4. **性能优化**：
    - SQLite适合中小型应用，高并发场景考虑迁移到MySQL
    - 可以使用Redis缓存验证码
+   - 图片量大后建议迁移到 OSS/COS 等对象存储 + CDN
 
-4. **监控告警**：
+5. **监控告警**：
    - 配置PM2监控
    - 设置日志轮转
    - 配置异常告警
