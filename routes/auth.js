@@ -1,5 +1,5 @@
 const express = require('express');
-const { register, login, sendVerificationCode, resetPassword, getProfile, manageAccounts, updateProfile } = require('../controllers/authController');
+const { register, login, logout, sendVerificationCode, resetPassword, getProfile, manageAccounts, updateProfile } = require('../controllers/authController');
 const { authenticateToken } = require('../middleware/auth');
 const { requireAdmin, requireAccountManagePermission } = require('../middleware/admin');
 
@@ -10,6 +10,9 @@ router.post('/auth/register', register);
 
 // 登录接口
 router.post('/auth/login', login);
+
+// 退出登录接口
+router.post('/auth/logout', authenticateToken, logout);
 
 // 发送验证码接口
 router.post('/auth/send-code', sendVerificationCode);

@@ -1,41 +1,16 @@
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
-const redis = require('redis');
 const { db } = require('../config/db');
+const { setKeyValue, getKeyValue, deleteKey } = require('../config/redis');
 const { getUserPermissions, checkUserHasPermission } = require('./permissionController');
+const { recordActivity } = require('../utils/activityLogger');
+const { createNotification } = require('../utils/notificationUtils');
+const { disconnectStaleSockets, disconnectUserSockets } = require('../socket/chatSocket');
 
 // 加载环境变量
 require('dotenv').config();
-
-// 验证码存储机制
-let verificationCodeStore = null;
-let useRedis = false;
-
-// 尝试连接Redis
-const redisClient = redis.createClient({
-  host: process.env.REDIS_HOST,
-  port: process.env.REDIS_PORT
-});
-
-redisClient.on('error', (err) => {
-  console.error('Redis connection failed, will use memory storage:', err.message);
-  // 初始化内存存储
-  verificationCodeStore = new Map();
-  useRedis = false;
-});
-
-redisClient.on('connect', () => {
-  console.log('Redis connected successfully');
-  verificationCodeStore = redisClient;
-  useRedis = true;
-});
-
-// 初始化内存存储作为备选
-if (!verificationCodeStore) {
-  verificationCodeStore = new Map();
-  useRedis = false;
-}
 
 // 生成6位随机验证码
 const generateVerificationCode = () => {
@@ -45,17 +20,7 @@ const generateVerificationCode = () => {
 // 存储验证码
 const storeVerificationCode = async (key, code, expiration = 60) => {
   try {
-    if (useRedis) {
-      await verificationCodeStore.set(key, code, 'EX', expiration);
-    } else {
-      // 内存存储，带过期时间
-      const item = {
-        code,
-        expireAt: Date.now() + expiration * 1000
-      };
-      verificationCodeStore.set(key, item);
-    }
-    return true;
+    return await setKeyValue(key, code, expiration);
   } catch (error) {
     console.error('Failed to store verification code:', error.message);
     return false;
@@ -65,19 +30,7 @@ const storeVerificationCode = async (key, code, expiration = 60) => {
 // 获取验证码
 const getVerificationCode = async (key) => {
   try {
-    if (useRedis) {
-      return await verificationCodeStore.get(key);
-    } else {
-      const item = verificationCodeStore.get(key);
-      if (!item) return null;
-
-      // 检查是否过期
-      if (Date.now() > item.expireAt) {
-        verificationCodeStore.delete(key);
-        return null;
-      }
-      return item.code;
-    }
+    return await getKeyValue(key);
   } catch (error) {
     console.error('Failed to get verification code:', error.message);
     return null;
@@ -87,12 +40,7 @@ const getVerificationCode = async (key) => {
 // 删除验证码
 const deleteVerificationCode = async (key) => {
   try {
-    if (useRedis) {
-      await verificationCodeStore.del(key);
-    } else {
-      verificationCodeStore.delete(key);
-    }
-    return true;
+    return await deleteKey(key);
   } catch (error) {
     console.error('Failed to delete verification code:', error.message);
     return false;
@@ -178,6 +126,19 @@ const query = (sql, params) => {
         reject(err);
       } else {
         resolve(rows);
+      }
+    });
+  });
+};
+
+// 执行SQL单行查询
+const get = (sql, params) => {
+  return new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(row);
       }
     });
   });
@@ -274,13 +235,21 @@ const register = async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
 
     // 插入新用户，包含新增字段的默认值
-    await run(
+    const result = await run(
       'INSERT INTO users (username, email, password, role, avatar_url, status, bio) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [username, email, hashedPassword, 'user', '', 'enabled', '']
     );
 
     // 删除验证码
     await deleteVerificationCode(key);
+
+    // 记录注册活动
+    recordActivity(req, {
+      userId: result.insertId,
+      action: '注册了新账户',
+      type: 'auth',
+      targetName: username
+    });
 
     // 返回注册成功信息
     res.status(201).json({ message: '注册成功' });
@@ -330,12 +299,30 @@ const login = async (req, res) => {
       return res.status(401).json({ error: '用户名或密码错误' });
     }
 
+    // 生成单端会话标识：后登录的会话会覆盖该值，使之前的 token 失效（顶号）
+    const sessionId = crypto.randomUUID();
+    await run(
+      'UPDATE users SET active_session_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [sessionId, user.id]
+    );
+
+    // 新会话生效后，立即断开该账号在其他设备的旧 Socket 连接
+    disconnectStaleSockets(user.id, sessionId);
+
     // 生成 JWT 令牌
     const token = jwt.sign(
-      { id: user.id, username: user.username, role: user.role },
+      { id: user.id, username: user.username, role: user.role, sid: sessionId },
       process.env.JWT_SECRET,
       { expiresIn: process.env.JWT_EXPIRES_IN }
     );
+
+    // 记录登录活动
+    recordActivity(req, {
+      userId: user.id,
+      action: '登录了系统',
+      type: 'auth',
+      targetName: null
+    });
 
     // 返回令牌和用户信息
     res.status(200).json({
@@ -349,6 +336,24 @@ const login = async (req, res) => {
     });
   } catch (error) {
     console.error('登录失败:', error.message);
+    res.status(500).json({ error: '服务器错误' });
+  }
+};
+
+// 退出登录：仅清除当前会话，避免旧 token 在有效期内继续可用
+const logout = async (req, res) => {
+  try {
+    await run(
+      'UPDATE users SET active_session_id = NULL WHERE id = ? AND active_session_id = ?',
+      [req.user.id, req.user.sid]
+    );
+
+    // 退出登录后断开该账号的 Socket 连接
+    disconnectUserSockets(req.user.id);
+
+    res.status(200).json({ message: '已退出登录' });
+  } catch (error) {
+    console.error('退出登录失败:', error.message);
     res.status(500).json({ error: '服务器错误' });
   }
 };
@@ -594,7 +599,7 @@ const manageAccounts = async (req, res) => {
 
     const getTargetUser = async (targetId) => {
       const users = await query(
-        'SELECT role FROM users WHERE id = ?',
+        'SELECT id, username, role FROM users WHERE id = ?',
         [targetId]
       );
       return users.length > 0 ? users[0] : null;
@@ -618,17 +623,33 @@ const manageAccounts = async (req, res) => {
 
     switch (type) {
       case 'query': {
+        const { page = 1, page_size = 12 } = req.body;
+        const offset = (page - 1) * page_size;
+        
+        const countResult = await get('SELECT COUNT(*) as total FROM users');
+        
         const users = await query(
-          'SELECT id, username, email, role, avatar_url, status, bio, created_at FROM users ORDER BY created_at DESC'
+          "SELECT id, username, email, role, avatar_url, status, bio, strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime') as created_at FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?",
+          [page_size, offset]
         );
-        // 为每个用户添加权限信息
+        
         const usersWithPermissions = await Promise.all(
           users.map(async (user) => {
             const permissions = await getUserPermissions(user.id, user.role);
             return { ...user, permissions };
           })
         );
-        res.status(200).json({ users: usersWithPermissions, currentRole });
+        
+        res.status(200).json({ 
+          users: usersWithPermissions, 
+          currentRole,
+          pagination: {
+            page,
+            page_size,
+            total: countResult.total,
+            total_pages: Math.ceil(countResult.total / page_size)
+          }
+        });
         break;
       }
       case 'update': {
@@ -672,6 +693,13 @@ const manageAccounts = async (req, res) => {
           params
         );
 
+        recordActivity(req, {
+          userId: currentUserId,
+          action: '修改了账户信息',
+          type: 'data',
+          targetName: targetUser.username || username || ''
+        });
+
         res.status(200).json({ message: '账户信息更新成功' });
         break;
       }
@@ -705,6 +733,13 @@ const manageAccounts = async (req, res) => {
           'DELETE FROM users WHERE id = ?',
           [id]
         );
+
+        recordActivity(req, {
+          userId: currentUserId,
+          action: '删除了账户',
+          type: 'data',
+          targetName: targetUser.username
+        });
 
         res.status(200).json({ message: '账户已删除' });
         break;
@@ -743,6 +778,14 @@ const manageAccounts = async (req, res) => {
           'UPDATE users SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
           [status, id]
         );
+
+        const statusText = status === 'enabled' ? '启用' : '禁用';
+        recordActivity(req, {
+          userId: currentUserId,
+          action: `${statusText}了账户`,
+          type: 'data',
+          targetName: targetUser.username
+        });
 
         res.status(200).json({ message: '账户状态更新成功' });
         break;
@@ -789,6 +832,22 @@ const manageAccounts = async (req, res) => {
           'UPDATE users SET role = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
           [role, id]
         );
+
+        recordActivity(req, {
+          userId: currentUserId,
+          action: '修改了账户权限',
+          type: 'data',
+          targetName: targetUser.username
+        });
+
+        const notificationTitle = role === 'admin' ? '您已被设置为管理员' : '您已被设置为普通用户';
+        createNotification({
+          userId: id,
+          type: 'system',
+          title: notificationTitle,
+          relatedId: id,
+          relatedType: 'role_change'
+        });
 
         res.status(200).json({ message: '账户权限更新成功' });
         break;
@@ -841,7 +900,7 @@ const updateProfile = async (req, res) => {
 
       fs.writeFileSync(filePath, buffer);
 
-      const avatarUrl = `http://localhost:3000/uploads/${filename}`;
+      const avatarUrl = `/uploads/${filename}`;
       updateFields.push('avatar_url = ?');
       params.push(avatarUrl);
     }
@@ -857,6 +916,14 @@ const updateProfile = async (req, res) => {
       params
     );
 
+    // 记录更新个人信息活动
+    recordActivity(req, {
+      userId: userId,
+      action: '修改了个人信息',
+      type: 'data',
+      targetName: null
+    });
+
     res.status(200).json({ message: '个人信息更新成功' });
   } catch (error) {
     console.error('更新个人信息失败:', error.message);
@@ -867,6 +934,7 @@ const updateProfile = async (req, res) => {
 module.exports = {
   register,
   login,
+  logout,
   sendVerificationCode,
   resetPassword,
   getProfile,

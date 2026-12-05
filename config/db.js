@@ -8,14 +8,88 @@ const db = new sqlite3.Database(dbPath, (err) => {
     console.error('Error opening database:', err.message);
   } else {
     console.log('Connected to SQLite database');
+    db.run('PRAGMA foreign_keys = ON;', (fkErr) => {
+      if (fkErr) {
+        console.error('Failed to enable foreign keys:', fkErr.message);
+      } else {
+        console.log('Foreign keys enabled');
+      }
+    });
   }
 });
+
+const runSql = (sql) => {
+  return new Promise((resolve, reject) => {
+    db.run(sql, (err) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    });
+  });
+};
+
+const query = (sql, params = []) => {
+  return new Promise((resolve, reject) => {
+    db.all(sql, params, (err, rows) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(rows);
+      }
+    });
+  });
+};
+
+const run = (sql, params = []) => {
+  return new Promise((resolve, reject) => {
+    db.run(sql, params, function (err) {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(this);
+      }
+    });
+  });
+};
+
+// 历史数据里的图片地址是 http://localhost:3000/uploads/xxx，统一迁移为相对路径
+const normalizeUploadUrls = async () => {
+  const targets = [
+    { table: 'messages', column: 'content', filter: "type = 'image'" },
+    { table: 'users', column: 'avatar_url' },
+    { table: 'conversations', column: 'avatar_url' },
+    { table: 'activity_records', column: 'user_avatar' },
+  ];
+
+  for (const { table, column, filter } of targets) {
+    const where = [
+      `${column} LIKE 'http%'`,
+      `${column} LIKE '%/uploads/%'`,
+    ];
+    if (filter) where.push(filter);
+
+    const rows = await query(
+      `SELECT id, ${column} AS value FROM ${table} WHERE ${where.join(' AND ')}`
+    );
+
+    for (const row of rows) {
+      const value = typeof row.value === 'string' ? row.value : '';
+      const index = value.indexOf('/uploads/');
+      if (index === -1) continue;
+      await run(`UPDATE ${table} SET ${column} = ? WHERE id = ?`, [
+        value.slice(index),
+        row.id,
+      ]);
+    }
+  }
+};
 
 // 初始化数据库
 const initDatabase = async () => {
   try {
-    // 创建用户表
-    db.run(`
+    await runSql(`
       CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         username TEXT UNIQUE NOT NULL,
@@ -29,86 +103,62 @@ const initDatabase = async () => {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
-    `, (err) => {
-      if (err) {
-        console.error('Error creating users table:', err.message);
-      } else {
-        console.log('Users table created successfully');
-      }
-    });
+    `);
+    console.log('Users table created successfully');
 
-    // 为现有表添加字段
-    db.run(`ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'enabled'`, (err) => {
-      if (err && !err.message.includes('duplicate column name')) {
-        console.error('Error adding status column:', err.message);
-      }
-    });
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'enabled'`);
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
 
-    db.run(`ALTER TABLE users ADD COLUMN deleted_at TIMESTAMP`, (err) => {
-      if (err && !err.message.includes('duplicate column name')) {
-        console.error('Error adding deleted_at column:', err.message);
-      }
-    });
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN deleted_at TIMESTAMP`);
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
 
-    db.run(`ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'`, (err) => {
-      if (err && !err.message.includes('duplicate column name')) {
-        console.error('Error adding role column:', err.message);
-      } else if (!err) {
-        console.log('Role column added successfully');
-      }
-    });
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'`);
+      console.log('Role column added successfully');
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
 
-    db.run(`ALTER TABLE users ADD COLUMN avatar_url TEXT DEFAULT ''`, (err) => {
-      if (err && !err.message.includes('duplicate column name')) {
-        console.error('Error adding avatar_url column:', err.message);
-      } else if (!err) {
-        console.log('Avatar_url column added successfully');
-      }
-    });
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN avatar_url TEXT DEFAULT ''`);
+      console.log('Avatar_url column added successfully');
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
 
-    db.run(`ALTER TABLE users ADD COLUMN bio TEXT DEFAULT ''`, (err) => {
-      if (err && !err.message.includes('duplicate column name')) {
-        console.error('Error adding bio column:', err.message);
-      } else if (!err) {
-        console.log('Bio column added successfully');
-      }
-    });
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN bio TEXT DEFAULT ''`);
+      console.log('Bio column added successfully');
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
 
-    // 迁移现有用户数据，设置默认值
-    db.run(`UPDATE users SET role = COALESCE(role, 'user') WHERE role IS NULL`, (err) => {
-      if (err) {
-        console.error('Error updating role for existing users:', err.message);
-      } else {
-        console.log('Role migrated for existing users');
-      }
-    });
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN active_session_id TEXT`);
+      console.log('Active session id column added successfully');
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
 
-    db.run(`UPDATE users SET avatar_url = COALESCE(avatar_url, '') WHERE avatar_url IS NULL`, (err) => {
-      if (err) {
-        console.error('Error updating avatar_url for existing users:', err.message);
-      } else {
-        console.log('Avatar_url migrated for existing users');
-      }
-    });
+    await runSql(`UPDATE users SET role = COALESCE(role, 'user') WHERE role IS NULL`);
+    console.log('Role migrated for existing users');
 
-    db.run(`UPDATE users SET bio = COALESCE(bio, '') WHERE bio IS NULL`, (err) => {
-      if (err) {
-        console.error('Error updating bio for existing users:', err.message);
-      } else {
-        console.log('Bio migrated for existing users');
-      }
-    });
+    await runSql(`UPDATE users SET avatar_url = COALESCE(avatar_url, '') WHERE avatar_url IS NULL`);
+    console.log('Avatar_url migrated for existing users');
 
-    db.run(`UPDATE users SET status = COALESCE(status, 'enabled') WHERE status IS NULL`, (err) => {
-      if (err) {
-        console.error('Error updating status for existing users:', err.message);
-      } else {
-        console.log('Status migrated for existing users');
-      }
-    });
+    await runSql(`UPDATE users SET bio = COALESCE(bio, '') WHERE bio IS NULL`);
+    console.log('Bio migrated for existing users');
 
-    // 创建导航信息表
-    db.run(`
+    await runSql(`UPDATE users SET status = COALESCE(status, 'enabled') WHERE status IS NULL`);
+    console.log('Status migrated for existing users');
+
+    await runSql(`
       CREATE TABLE IF NOT EXISTS navigation (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
@@ -118,16 +168,23 @@ const initDatabase = async () => {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
-    `, (err) => {
-      if (err) {
-        console.error('Error creating navigation table:', err.message);
-      } else {
-        console.log('Navigation table created successfully');
-      }
-    });
+    `);
+    console.log('Navigation table created successfully');
 
-    // 创建权限申请表
-    db.run(`
+    await runSql(`
+      CREATE TABLE IF NOT EXISTS navigation_menu (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        navigation_id INTEGER NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(navigation_id),
+        FOREIGN KEY (navigation_id) REFERENCES navigation(id) ON DELETE CASCADE
+      )
+    `);
+    console.log('Navigation menu table created successfully');
+
+    await runSql(`
       CREATE TABLE IF NOT EXISTS permission_applications (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         applicant_id INTEGER NOT NULL,
@@ -141,16 +198,10 @@ const initDatabase = async () => {
         FOREIGN KEY (applicant_id) REFERENCES users(id),
         FOREIGN KEY (approver_id) REFERENCES users(id)
       )
-    `, (err) => {
-      if (err) {
-        console.error('Error creating permission_applications table:', err.message);
-      } else {
-        console.log('Permission applications table created successfully');
-      }
-    });
+    `);
+    console.log('Permission applications table created successfully');
 
-    // 创建用户权限表
-    db.run(`
+    await runSql(`
       CREATE TABLE IF NOT EXISTS user_permissions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
@@ -161,15 +212,273 @@ const initDatabase = async () => {
         FOREIGN KEY (user_id) REFERENCES users(id),
         FOREIGN KEY (granted_by) REFERENCES users(id)
       )
-    `, (err) => {
-      if (err) {
-        console.error('Error creating user_permissions table:', err.message);
-      } else {
-        console.log('User permissions table created successfully');
+    `);
+    console.log('User permissions table created successfully');
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS activity_records (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          user_name TEXT,
+          user_avatar TEXT,
+          user_role TEXT,
+          action TEXT NOT NULL,
+          target_name TEXT,
+          type TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'success',
+          ip_address TEXT,
+          user_agent TEXT,
+          created_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))
+        )
+      `);
+      console.log('Activity records table created successfully');
+
+      try {
+        await runSql(`CREATE INDEX IF NOT EXISTS idx_activity_records_user_id ON activity_records(user_id)`);
+        console.log('Index idx_activity_records_user_id created successfully');
+      } catch (idxErr) {
+        console.error('Error creating index idx_activity_records_user_id:', idxErr.message);
       }
-    });
+
+      try {
+        await runSql(`CREATE INDEX IF NOT EXISTS idx_activity_records_type ON activity_records(type)`);
+        console.log('Index idx_activity_records_type created successfully');
+      } catch (idxErr) {
+        console.error('Error creating index idx_activity_records_type:', idxErr.message);
+      }
+
+      try {
+        await runSql(`CREATE INDEX IF NOT EXISTS idx_activity_records_created_at ON activity_records(created_at)`);
+        console.log('Index idx_activity_records_created_at created successfully');
+      } catch (idxErr) {
+        console.error('Error creating index idx_activity_records_created_at:', idxErr.message);
+      }
+    } catch (tableErr) {
+      console.error('Error creating activity_records table:', tableErr.message);
+    }
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS notifications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          type TEXT NOT NULL,
+          title TEXT NOT NULL,
+          content TEXT,
+          related_id INTEGER,
+          related_type TEXT,
+          is_read INTEGER DEFAULT 0,
+          created_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))
+        )
+      `);
+      console.log('Notifications table created successfully');
+
+      try {
+        await runSql(`CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON notifications(user_id)`);
+        console.log('Index idx_notifications_user_id created successfully');
+      } catch (idxErr) {
+        console.error('Error creating index idx_notifications_user_id:', idxErr.message);
+      }
+
+      try {
+        await runSql(`CREATE INDEX IF NOT EXISTS idx_notifications_type ON notifications(type)`);
+        console.log('Index idx_notifications_type created successfully');
+      } catch (idxErr) {
+        console.error('Error creating index idx_notifications_type:', idxErr.message);
+      }
+
+      try {
+        await runSql(`CREATE INDEX IF NOT EXISTS idx_notifications_is_read ON notifications(is_read)`);
+        console.log('Index idx_notifications_is_read created successfully');
+      } catch (idxErr) {
+        console.error('Error creating index idx_notifications_is_read:', idxErr.message);
+      }
+    } catch (tableErr) {
+      console.error('Error creating notifications table:', tableErr.message);
+    }
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS friend_requests (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          sender_id INTEGER NOT NULL,
+          receiver_id INTEGER NOT NULL,
+          message TEXT DEFAULT '',
+          status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'rejected', 'cancelled')),
+          created_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')),
+          updated_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')),
+          FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (receiver_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
+      await runSql(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_friend_requests_pending
+        ON friend_requests(sender_id, receiver_id) WHERE status = 'pending'
+      `);
+      await runSql(`
+        CREATE INDEX IF NOT EXISTS idx_friend_requests_receiver
+        ON friend_requests(receiver_id, status)
+      `);
+      console.log('Friend requests table created successfully');
+    } catch (tableErr) {
+      console.error('Error creating friend_requests table:', tableErr.message);
+    }
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS friendships (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          friend_id INTEGER NOT NULL,
+          created_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')),
+          UNIQUE(user_id, friend_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (friend_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
+      await runSql(`CREATE INDEX IF NOT EXISTS idx_friendships_user ON friendships(user_id)`);
+
+      try {
+        await runSql(`ALTER TABLE friendships ADD COLUMN remark TEXT`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      console.log('Friendships table created successfully');
+    } catch (tableErr) {
+      console.error('Error creating friendships table:', tableErr.message);
+    }
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS conversations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          type TEXT DEFAULT 'private',
+          conversation_key TEXT UNIQUE,
+          created_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')),
+          updated_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime'))
+        )
+      `);
+
+      try {
+        await runSql(`ALTER TABLE conversations ADD COLUMN name TEXT`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      try {
+        await runSql(`ALTER TABLE conversations ADD COLUMN owner_id INTEGER`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      try {
+        await runSql(`ALTER TABLE conversations ADD COLUMN avatar_url TEXT`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      try {
+        await runSql(`ALTER TABLE conversations ADD COLUMN announcement TEXT`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      console.log('Conversations table created successfully');
+    } catch (tableErr) {
+      console.error('Error creating conversations table:', tableErr.message);
+    }
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS conversation_members (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          conversation_id INTEGER NOT NULL,
+          user_id INTEGER NOT NULL,
+          last_read_message_id INTEGER DEFAULT 0,
+          joined_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')),
+          UNIQUE(conversation_id, user_id),
+          FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
+      await runSql(`CREATE INDEX IF NOT EXISTS idx_conversation_members_user ON conversation_members(user_id)`);
+
+      try {
+        await runSql(`ALTER TABLE conversation_members ADD COLUMN hidden INTEGER DEFAULT 0`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      console.log('Conversation members table created successfully');
+    } catch (tableErr) {
+      console.error('Error creating conversation_members table:', tableErr.message);
+    }
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          conversation_id INTEGER NOT NULL,
+          sender_id INTEGER NOT NULL,
+          type TEXT DEFAULT 'text',
+          content TEXT NOT NULL,
+          created_at TEXT DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')),
+          deleted_at TEXT,
+          FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+          FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
+      await runSql(`
+        CREATE INDEX IF NOT EXISTS idx_messages_conversation
+        ON messages(conversation_id, id DESC)
+      `);
+
+      try {
+        await runSql(`ALTER TABLE messages ADD COLUMN quote_message_id INTEGER`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      try {
+        await runSql(`ALTER TABLE messages ADD COLUMN recalled_at TEXT`);
+      } catch (err) {
+        if (!err.message.includes('duplicate column name')) throw err;
+      }
+
+      console.log('Messages table created successfully');
+    } catch (tableErr) {
+      console.error('Error creating messages table:', tableErr.message);
+    }
+
+    try {
+      await runSql(`
+        CREATE TABLE IF NOT EXISTS conversation_clears (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          conversation_id INTEGER NOT NULL,
+          cleared_message_id INTEGER DEFAULT 0,
+          UNIQUE(user_id, conversation_id),
+          FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
+      console.log('Conversation clears table created successfully');
+    } catch (tableErr) {
+      console.error('Error creating conversation_clears table:', tableErr.message);
+    }
+
+    try {
+      await normalizeUploadUrls();
+      console.log('Upload urls normalized to relative path');
+    } catch (migrateErr) {
+      console.error('Normalize upload urls failed:', migrateErr.message);
+    }
+
   } catch (error) {
     console.error('Database initialization failed:', error.message);
+    throw error;
   }
 };
 
@@ -195,6 +504,8 @@ const testConnection = async () => {
 
 module.exports = {
   db,
+  query,
+  run,
   initDatabase,
   testConnection
 };
