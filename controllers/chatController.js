@@ -51,6 +51,7 @@ const run = (sql, params = []) => {
 const toPublicUser = (row, onlineIds) => ({
   id: row.id,
   username: row.username,
+  account: row.account || '',
   avatar_url: row.avatar_url || '',
   bio: row.bio || '',
   role: row.role,
@@ -65,7 +66,7 @@ const getFriends = async (req, res) => {
     const params = [userId];
 
     let sql = `
-      SELECT u.id, u.username, u.avatar_url, u.bio, u.role,
+      SELECT u.id, u.username, u.account, u.avatar_url, u.bio, u.role,
         f.remark, f.created_at AS friend_since
       FROM friendships f
       JOIN users u ON u.id = f.friend_id
@@ -75,8 +76,8 @@ const getFriends = async (req, res) => {
     `;
 
     if (keyword) {
-      sql += ' AND u.username LIKE ?';
-      params.push(`%${keyword}%`);
+      sql += ' AND (u.account LIKE ? OR u.username LIKE ?)';
+      params.push(`%${keyword}%`, `%${keyword}%`);
     }
 
     sql += ' ORDER BY u.username COLLATE NOCASE ASC';
@@ -138,8 +139,10 @@ const getFriendRequests = async (req, res) => {
       `
         SELECT fr.*,
           s.username AS sender_username,
+          s.account AS sender_account,
           s.avatar_url AS sender_avatar,
           r.username AS receiver_username,
+          r.account AS receiver_account,
           r.avatar_url AS receiver_avatar
         FROM friend_requests fr
         JOIN users s ON s.id = fr.sender_id
@@ -156,8 +159,18 @@ const getFriendRequests = async (req, res) => {
     const requests = rows.map((row) => {
       const incoming = row.receiver_id === userId;
       const user = incoming
-        ? { id: row.sender_id, username: row.sender_username, avatar_url: row.sender_avatar }
-        : { id: row.receiver_id, username: row.receiver_username, avatar_url: row.receiver_avatar };
+        ? {
+            id: row.sender_id,
+            username: row.sender_username,
+            account: row.sender_account,
+            avatar_url: row.sender_avatar,
+          }
+        : {
+            id: row.receiver_id,
+            username: row.receiver_username,
+            account: row.receiver_account,
+            avatar_url: row.receiver_avatar,
+          };
 
       return {
         id: row.id,
@@ -388,16 +401,16 @@ const searchUsers = async (req, res) => {
 
     const rows = await query(
       `
-        SELECT u.id, u.username, u.avatar_url, u.bio, u.role
+        SELECT u.id, u.username, u.account, u.avatar_url, u.bio, u.role
         FROM users u
         WHERE u.id <> ?
           AND u.deleted_at IS NULL
           AND u.status = 'enabled'
-          AND u.username = ? COLLATE NOCASE
+          AND (u.account = ? COLLATE NOCASE OR u.username = ? COLLATE NOCASE)
         ORDER BY u.username COLLATE NOCASE ASC
         LIMIT 1
       `,
-      [userId, keyword]
+      [userId, keyword, keyword]
     );
 
     const onlineIds = await getOnlineUserIds();
@@ -480,7 +493,7 @@ const getConversations = async (req, res) => {
       if (conversation.type === 'private') {
         const peer = await get(
           `
-            SELECT u.id, u.username, u.avatar_url,
+            SELECT u.id, u.username, u.account, u.avatar_url, u.bio,
               (SELECT f.remark FROM friendships f WHERE f.user_id = ? AND f.friend_id = u.id) AS remark
             FROM conversation_members pcm
             JOIN users u ON u.id = pcm.user_id
@@ -495,8 +508,10 @@ const getConversations = async (req, res) => {
           conversation.peer = {
             id: peer.id,
             username: peer.username,
+            account: peer.account || '',
             avatar_url: peer.avatar_url || '',
             online: onlineIds.has(peer.id),
+            bio: peer.bio || '',
           };
 
           const peerMember = await get(
@@ -534,7 +549,7 @@ const createConversation = async (req, res) => {
     }
 
     const peer = await get(
-      'SELECT id, username, avatar_url, status, deleted_at FROM users WHERE id = ?',
+      'SELECT id, username, account, avatar_url, bio, status, deleted_at FROM users WHERE id = ?',
       [peerId]
     );
 
@@ -546,15 +561,7 @@ const createConversation = async (req, res) => {
       return res.status(400).json({ error: '该用户当前不可聊天' });
     }
 
-    const friendship = await get(
-      'SELECT id FROM friendships WHERE user_id = ? AND friend_id = ?',
-      [userId, peerId]
-    );
-
-    if (!friendship) {
-      return res.status(403).json({ error: '只能和好友发起聊天' });
-    }
-
+    // 企业内免好友即可发起私聊：好友关系只用于通讯录分组，不作为聊天前置条件
     const minId = Math.min(userId, peerId);
     const maxId = Math.max(userId, peerId);
     const conversationKey = `private:${minId}:${maxId}`;
@@ -620,8 +627,10 @@ const createConversation = async (req, res) => {
         peer: {
           id: peer.id,
           username: peer.username,
+          account: peer.account || '',
           avatar_url: peer.avatar_url || '',
           online: onlineIds.has(peer.id),
+          bio: peer.bio || '',
         },
         memberCount: 2,
         ownerId: null,
@@ -1118,7 +1127,7 @@ const createGroup = async (req, res) => {
     )];
 
     if (memberIds.length === 0) {
-      return res.status(400).json({ error: '请选择至少一位好友' });
+      return res.status(400).json({ error: '请选择至少一位群成员' });
     }
 
     if (memberIds.length > 99) {
@@ -1126,13 +1135,14 @@ const createGroup = async (req, res) => {
     }
 
     const placeholders = memberIds.map(() => '?').join(',');
-    const friendRows = await query(
-      `SELECT friend_id FROM friendships WHERE user_id = ? AND friend_id IN (${placeholders})`,
-      [userId, ...memberIds]
+    // 企业内免好友即可拉群：只校验成员账号是否存在且可用
+    const validRows = await query(
+      `SELECT id FROM users WHERE id IN (${placeholders}) AND deleted_at IS NULL AND status <> 'disabled'`,
+      memberIds
     );
 
-    if (friendRows.length !== memberIds.length) {
-      return res.status(403).json({ error: '只能邀请好友加入群聊' });
+    if (validRows.length !== memberIds.length) {
+      return res.status(400).json({ error: '部分成员不存在或已停用' });
     }
 
     await run('BEGIN IMMEDIATE TRANSACTION');
@@ -1215,7 +1225,7 @@ const getConversationMembers = async (req, res) => {
     }
 
     const rows = await query(
-      `SELECT u.id, u.username, u.avatar_url, u.role, u.bio
+      `SELECT u.id, u.username, u.account, u.avatar_url, u.role, u.bio
        FROM conversation_members cm
        JOIN users u ON u.id = cm.user_id
        WHERE cm.conversation_id = ? AND u.deleted_at IS NULL
@@ -1229,6 +1239,7 @@ const getConversationMembers = async (req, res) => {
       members: rows.map(row => ({
         id: row.id,
         username: row.username,
+        account: row.account || '',
         avatar_url: row.avatar_url || '',
         bio: row.bio || '',
         role: row.role,
@@ -1274,17 +1285,18 @@ const inviteGroupMembers = async (req, res) => {
     )];
 
     if (requestedIds.length === 0) {
-      return res.status(400).json({ error: '请选择要邀请的好友' });
+      return res.status(400).json({ error: '请选择要邀请的成员' });
     }
 
     const placeholders = requestedIds.map(() => '?').join(',');
-    const friendRows = await query(
-      `SELECT friend_id FROM friendships WHERE user_id = ? AND friend_id IN (${placeholders})`,
-      [userId, ...requestedIds]
+    // 企业内免好友即可邀请入群：只校验账号状态
+    const validRows = await query(
+      `SELECT id FROM users WHERE id IN (${placeholders}) AND deleted_at IS NULL AND status <> 'disabled'`,
+      requestedIds
     );
 
-    if (friendRows.length !== requestedIds.length) {
-      return res.status(403).json({ error: '只能邀请好友加入群聊' });
+    if (validRows.length !== requestedIds.length) {
+      return res.status(400).json({ error: '部分成员不存在或已停用' });
     }
 
     const existingRows = await query(
