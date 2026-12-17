@@ -86,6 +86,33 @@ const normalizeUploadUrls = async () => {
   }
 };
 
+// 为历史用户补齐绿洲・Handle
+const backfillUserAccounts = async () => {
+  const { createUniqueAccount } = require('../utils/accountUtils');
+  const rows = await query(
+    "SELECT id FROM users WHERE account IS NULL OR account = ''"
+  );
+
+  for (const row of rows) {
+    const account = await createUniqueAccount(async (candidate) => {
+      const existing = await query(
+        'SELECT id FROM users WHERE account = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
+        [candidate, candidate]
+      );
+      return existing.length > 0;
+    });
+    await run('UPDATE users SET account = ? WHERE id = ?', [account, row.id]);
+  }
+
+  await runSql(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_account ON users(account COLLATE NOCASE)'
+  );
+
+  if (rows.length > 0) {
+    console.log(`Backfilled ${rows.length} user account(s)`);
+  }
+};
+
 // 初始化数据库
 const initDatabase = async () => {
   try {
@@ -142,6 +169,20 @@ const initDatabase = async () => {
     try {
       await runSql(`ALTER TABLE users ADD COLUMN active_session_id TEXT`);
       console.log('Active session id column added successfully');
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
+
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN account TEXT`);
+      console.log('Account column added successfully');
+    } catch (err) {
+      if (!err.message.includes('duplicate column name')) throw err;
+    }
+
+    try {
+      await runSql(`ALTER TABLE users ADD COLUMN account_updated_month TEXT DEFAULT ''`);
+      console.log('Account updated month column added successfully');
     } catch (err) {
       if (!err.message.includes('duplicate column name')) throw err;
     }
@@ -474,6 +515,13 @@ const initDatabase = async () => {
       console.log('Upload urls normalized to relative path');
     } catch (migrateErr) {
       console.error('Normalize upload urls failed:', migrateErr.message);
+    }
+
+    try {
+      await backfillUserAccounts();
+      console.log('User accounts ready');
+    } catch (accountErr) {
+      console.error('Backfill user accounts failed:', accountErr.message);
     }
 
   } catch (error) {

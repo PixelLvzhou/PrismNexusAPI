@@ -8,6 +8,7 @@ const { getUserPermissions, checkUserHasPermission } = require('./permissionCont
 const { recordActivity } = require('../utils/activityLogger');
 const { createNotification } = require('../utils/notificationUtils');
 const { disconnectStaleSockets, disconnectUserSockets } = require('../socket/chatSocket');
+const { validateAccount, createUniqueAccount } = require('../utils/accountUtils');
 
 // 加载环境变量
 require('dotenv').config();
@@ -15,6 +16,29 @@ require('dotenv').config();
 // 生成6位随机验证码
 const generateVerificationCode = () => {
   return Math.floor(100000 + Math.random() * 900000).toString();
+};
+
+// 当前月份（本地时区），用于限制绿洲・Handle每月只能修改一次
+const getCurrentAccountMonth = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const getNextAccountMonthLabel = () => {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  return `${next.getFullYear()}年${next.getMonth() + 1}月1日`;
+};
+
+// 生成未被占用的绿洲・Handle（同时避免与已有用户名冲突，保证登录标识唯一）
+const createAvailableAccount = async () => {
+  return createUniqueAccount(async (candidate) => {
+    const existing = await query(
+      'SELECT id FROM users WHERE account = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1',
+      [candidate, candidate]
+    );
+    return existing.length > 0;
+  });
 };
 
 // 存储验证码
@@ -234,10 +258,13 @@ const register = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
+    // 注册时自动生成唯一的绿洲・Handle（登录与搜索凭证）
+    const account = await createAvailableAccount();
+
     // 插入新用户，包含新增字段的默认值
     const result = await run(
-      'INSERT INTO users (username, email, password, role, avatar_url, status, bio) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [username, email, hashedPassword, 'user', '', 'enabled', '']
+      'INSERT INTO users (username, email, password, role, avatar_url, status, bio, account) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [username, email, hashedPassword, 'user', '', 'enabled', '', account]
     );
 
     // 删除验证码
@@ -251,8 +278,8 @@ const register = async (req, res) => {
       targetName: username
     });
 
-    // 返回注册成功信息
-    res.status(201).json({ message: '注册成功' });
+    // 返回注册成功信息与自动生成的绿洲・Handle
+    res.status(201).json({ message: '注册成功', account });
   } catch (error) {
     console.error('注册失败:', error.message);
     res.status(500).json({ error: '服务器错误' });
@@ -269,16 +296,21 @@ const login = async (req, res) => {
     }
 
     const { username, password } = req.body;
+    const identifier = typeof username === 'string' ? username.trim() : '';
 
     // 验证输入
-    if (!username || !password) {
-      return res.status(400).json({ error: '请提供用户名和密码' });
+    if (!identifier || !password) {
+      return res.status(400).json({ error: '请提供账户和密码' });
     }
 
-    // 查找用户（排除已删除的账户）
+    // 优先按绿洲・Handle匹配，同时兼容历史用户名登录
     const users = await query(
-      'SELECT * FROM users WHERE username = ? AND deleted_at IS NULL',
-      [username]
+      `SELECT * FROM users
+       WHERE (account = ? COLLATE NOCASE OR username = ?)
+         AND deleted_at IS NULL
+       ORDER BY CASE WHEN account = ? COLLATE NOCASE THEN 0 ELSE 1 END
+       LIMIT 1`,
+      [identifier, identifier, identifier]
     );
 
     if (users.length === 0) {
@@ -330,6 +362,7 @@ const login = async (req, res) => {
       user: {
         id: user.id,
         username: user.username,
+        account: user.account || '',
         email: user.email,
         role: user.role
       }
@@ -402,7 +435,7 @@ const sendVerificationCode = async (req, res) => {
     } else if (type === 'mod') {
       // 修改模式，保持现有逻辑
       if (!username || !email) {
-        return res.status(400).json({ error: '请提供用户名和邮箱' });
+        return res.status(400).json({ error: '请提供账户和邮箱' });
       }
 
       // 邮箱校验
@@ -411,14 +444,14 @@ const sendVerificationCode = async (req, res) => {
         return res.status(400).json({ error: emailValidation.msg });
       }
 
-      // 检查用户名和邮箱绑定关系
+      // 检查账户（绿洲・Handle 或原用户名）与邮箱的绑定关系
       const users = await query(
-        'SELECT * FROM users WHERE username = ? AND email = ?',
-        [username, email]
+        'SELECT * FROM users WHERE (account = ? COLLATE NOCASE OR username = ?) AND email = ?',
+        [username, username, email]
       );
 
       if (users.length === 0) {
-        return res.status(400).json({ error: '用户名和邮箱不匹配' });
+        return res.status(400).json({ error: '账户和邮箱不匹配' });
       }
 
       key = `${username}:${email}`;
@@ -476,17 +509,17 @@ const resetPassword = async (req, res) => {
     } else if (type === 'mod') {
       // 修改模式
       if (!username || !email || !code) {
-        return res.status(400).json({ error: '请提供用户名、邮箱和验证码' });
+        return res.status(400).json({ error: '请提供账户、邮箱和验证码' });
       }
 
-      // 检查用户名和邮箱绑定关系
+      // 检查账户（绿洲・Handle 或原用户名）与邮箱的绑定关系
       const users = await query(
-        'SELECT * FROM users WHERE username = ? AND email = ?',
-        [username, email]
+        'SELECT * FROM users WHERE (account = ? COLLATE NOCASE OR username = ?) AND email = ?',
+        [username, username, email]
       );
 
       if (users.length === 0) {
-        return res.status(400).json({ error: '用户名和邮箱不匹配' });
+        return res.status(400).json({ error: '账户和邮箱不匹配' });
       }
 
       user = users[0];
@@ -550,7 +583,7 @@ const getProfile = async (req, res) => {
     const userId = req.user.id;
 
     const users = await query(
-      'SELECT id, username, email, role, avatar_url, status, bio FROM users WHERE id = ?',
+      'SELECT id, username, account, account_updated_month, email, role, avatar_url, status, bio FROM users WHERE id = ?',
       [userId]
     );
 
@@ -564,6 +597,8 @@ const getProfile = async (req, res) => {
       user: {
         id: user.id,
         username: user.username,
+        account: user.account || '',
+        accountUpdatedMonth: user.account_updated_month || '',
         email: user.email,
         role: user.role,
         avatar_url: user.avatar_url,
@@ -629,7 +664,7 @@ const manageAccounts = async (req, res) => {
         const countResult = await get('SELECT COUNT(*) as total FROM users');
         
         const users = await query(
-          "SELECT id, username, email, role, avatar_url, status, bio, strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime') as created_at FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?",
+          "SELECT id, username, account, email, role, avatar_url, status, bio, strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime') as created_at FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?",
           [page_size, offset]
         );
         
@@ -864,6 +899,50 @@ const manageAccounts = async (req, res) => {
 
 const fs = require('fs');
 const path = require('path');
+const sharp = require('sharp');
+
+// 头像输出尺寸（正方形）
+const AVATAR_OUTPUT_SIZE = 512;
+
+// 依据前端上传的裁剪参数（原图像素坐标 + 固定正方形边长）生成裁剪后的头像
+const cropAvatarImage = async (sourceBuffer, crop) => {
+  const size = Number(crop && crop.size);
+  const left = Number(crop && crop.x);
+  const top = Number(crop && crop.y);
+
+  if (!Number.isFinite(size) || !Number.isFinite(left) || !Number.isFinite(top) || size <= 0) {
+    throw new Error('INVALID_CROP');
+  }
+
+  // 先按 EXIF 方向校正，保证与浏览器预览的坐标系完全一致
+  const { data, info } = await sharp(sourceBuffer)
+    .rotate()
+    .toBuffer({ resolveWithObject: true });
+
+  if (!info.width || !info.height) {
+    throw new Error('INVALID_CROP');
+  }
+
+  // 裁剪框尺寸固定，越界部分自动收拢到图片内部
+  const side = Math.min(Math.round(size), info.width, info.height);
+  if (side <= 0) {
+    throw new Error('INVALID_CROP');
+  }
+
+  const cropLeft = Math.min(Math.max(Math.round(left), 0), info.width - side);
+  const cropTop = Math.min(Math.max(Math.round(top), 0), info.height - side);
+
+  const requestedOutput = Number(crop && crop.output_size);
+  const outputSize = Number.isFinite(requestedOutput)
+    ? Math.min(Math.max(Math.round(requestedOutput), 128), 1024)
+    : AVATAR_OUTPUT_SIZE;
+
+  return sharp(data)
+    .extract({ left: cropLeft, top: cropTop, width: side, height: side })
+    .resize(outputSize, outputSize)
+    .png({ compressionLevel: 9 })
+    .toBuffer();
+};
 
 const updateProfile = async (req, res) => {
   try {
@@ -873,10 +952,11 @@ const updateProfile = async (req, res) => {
     }
 
     const userId = req.user.id;
-    const { username, bio, avatar_base64 } = req.body;
+    const { username, bio, avatar_base64, avatar_crop, account } = req.body;
 
     const updateFields = [];
     const params = [];
+    let accountChanged = false;
 
     if (username) {
       updateFields.push('username = ?');
@@ -887,6 +967,42 @@ const updateProfile = async (req, res) => {
       params.push(bio);
     }
 
+    if (account !== undefined) {
+      const nextAccount = String(account).trim();
+      const current = await get('SELECT account FROM users WHERE id = ?', [userId]);
+      const currentAccount = current ? current.account || '' : '';
+
+      if (nextAccount !== currentAccount) {
+        const validation = validateAccount(nextAccount);
+        if (!validation.valid) {
+          return res.status(400).json({ error: validation.msg });
+        }
+
+        const currentMonth = getCurrentAccountMonth();
+        const state = await get(
+          'SELECT account_updated_month FROM users WHERE id = ?',
+          [userId]
+        );
+        if (state && state.account_updated_month === currentMonth) {
+          return res.status(400).json({
+            error: `绿洲・Handle每月只能修改一次，下次可修改时间为${getNextAccountMonthLabel()}`,
+          });
+        }
+
+        const conflict = await query(
+          'SELECT id FROM users WHERE id <> ? AND (account = ? COLLATE NOCASE OR username = ? COLLATE NOCASE) LIMIT 1',
+          [userId, nextAccount, nextAccount]
+        );
+        if (conflict.length > 0) {
+          return res.status(400).json({ error: '该绿洲・Handle已被占用' });
+        }
+
+        updateFields.push('account = ?', 'account_updated_month = ?');
+        params.push(nextAccount, currentMonth);
+        accountChanged = true;
+      }
+    }
+
     if (avatar_base64) {
       const uploadDir = path.join(__dirname, '../uploads');
       if (!fs.existsSync(uploadDir)) {
@@ -895,10 +1011,27 @@ const updateProfile = async (req, res) => {
 
       const base64Data = avatar_base64.replace(/^data:image\/\w+;base64,/, '');
       const buffer = Buffer.from(base64Data, 'base64');
+
+      if (buffer.length === 0) {
+        return res.status(400).json({ error: '图片内容无效' });
+      }
+
+      let avatarBuffer = buffer;
+      if (avatar_crop) {
+        try {
+          avatarBuffer = await cropAvatarImage(buffer, avatar_crop);
+        } catch (cropError) {
+          const message = cropError.message === 'INVALID_CROP'
+            ? '裁剪参数无效'
+            : '图片处理失败，请更换图片重试';
+          return res.status(400).json({ error: message });
+        }
+      }
+
       const filename = `avatar_${userId}_${Date.now()}.png`;
       const filePath = path.join(uploadDir, filename);
 
-      fs.writeFileSync(filePath, buffer);
+      fs.writeFileSync(filePath, avatarBuffer);
 
       const avatarUrl = `/uploads/${filename}`;
       updateFields.push('avatar_url = ?');
@@ -924,7 +1057,11 @@ const updateProfile = async (req, res) => {
       targetName: null
     });
 
-    res.status(200).json({ message: '个人信息更新成功' });
+    res.status(200).json({
+      message: '个人信息更新成功',
+      accountChanged,
+      accountUpdatedMonth: accountChanged ? getCurrentAccountMonth() : undefined,
+    });
   } catch (error) {
     console.error('更新个人信息失败:', error.message);
     res.status(500).json({ error: '服务器错误' });
