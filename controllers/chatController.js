@@ -430,7 +430,7 @@ const getConversations = async (req, res) => {
     const rows = await query(
       `
         SELECT c.id, c.type, c.name, c.owner_id, c.avatar_url, c.announcement, c.updated_at,
-          cm.last_read_message_id, cm.hidden,
+          cm.last_read_message_id, cm.hidden, cm.joined_at,
           (SELECT COUNT(*) FROM conversation_members x WHERE x.conversation_id = c.id) AS member_count
         FROM conversation_members cm
         JOIN conversations c ON c.id = cm.conversation_id
@@ -451,25 +451,29 @@ const getConversations = async (req, res) => {
 
     for (const row of rows) {
       const clearedId = clearMap.get(row.id) || 0;
+      // 群聊成员只能看到本次入群之后的记录，列表预览与未读数同步过滤
+      const joinedAt = row.type === 'group' ? row.joined_at : null;
 
-      const lastMessage = await get(
-        `
+      const lastMessageSql = `
           SELECT m.content, m.type, m.created_at,
             CASE WHEN m.type = 'system' THEN '' ELSE u.username END AS sender_username
           FROM messages m
           LEFT JOIN users u ON u.id = m.sender_id
           WHERE m.conversation_id = ? AND m.deleted_at IS NULL AND m.id > ?
+          ${joinedAt ? 'AND m.created_at >= ?' : ''}
           ORDER BY m.id DESC LIMIT 1
-        `,
-        [row.id, clearedId]
-      );
+        `;
+      const lastMessageParams = joinedAt ? [row.id, clearedId, joinedAt] : [row.id, clearedId];
+      const lastMessage = await get(lastMessageSql, lastMessageParams);
 
-      const unreadRow = await get(
-        `SELECT COUNT(*) AS unread FROM messages
+      const unreadSql = `SELECT COUNT(*) AS unread FROM messages
          WHERE conversation_id = ? AND sender_id <> ? AND id > ?
-           AND type <> 'system' AND deleted_at IS NULL`,
-        [row.id, userId, Math.max(row.last_read_message_id || 0, clearedId)]
-      );
+           AND type <> 'system' AND deleted_at IS NULL
+           ${joinedAt ? 'AND created_at >= ?' : ''}`;
+      const unreadParams = joinedAt
+        ? [row.id, userId, Math.max(row.last_read_message_id || 0, clearedId), joinedAt]
+        : [row.id, userId, Math.max(row.last_read_message_id || 0, clearedId)];
+      const unreadRow = await get(unreadSql, unreadParams);
 
       const conversation = {
         id: row.id,
@@ -691,13 +695,19 @@ const getMessages = async (req, res) => {
     }
 
     const member = await get(
-      'SELECT id FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+      `SELECT cm.id, cm.joined_at, c.type AS conversation_type
+       FROM conversation_members cm
+       JOIN conversations c ON c.id = cm.conversation_id
+       WHERE cm.conversation_id = ? AND cm.user_id = ?`,
       [conversationId, userId]
     );
 
     if (!member) {
       return res.status(403).json({ error: '无权访问该会话' });
     }
+
+    // 群聊成员仅可查看本次入群之后的记录（重新入群视为新的入群时间）
+    const joinedAt = member.conversation_type === 'group' ? member.joined_at : null;
 
     const limitValue = Number(req.query.limit);
     const limit = Math.min(Math.max(Number.isInteger(limitValue) ? limitValue : 30, 1), 100);
@@ -722,6 +732,11 @@ const getMessages = async (req, res) => {
     if (Number.isInteger(beforeIdValue) && beforeIdValue > 0) {
       sql += ' AND m.id < ?';
       params.push(beforeIdValue);
+    }
+
+    if (joinedAt) {
+      sql += ' AND m.created_at >= ?';
+      params.push(joinedAt);
     }
 
     sql += ' ORDER BY m.id DESC LIMIT ?';

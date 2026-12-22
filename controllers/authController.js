@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
 const { db } = require('../config/db');
-const { setKeyValue, getKeyValue, deleteKey } = require('../config/redis');
+const { setKeyValue, getKeyValue, deleteKey, getOnlineUserIds } = require('../config/redis');
 const { getUserPermissions, checkUserHasPermission } = require('./permissionController');
 const { recordActivity } = require('../utils/activityLogger');
 const { createNotification } = require('../utils/notificationUtils');
@@ -620,7 +620,7 @@ const manageAccounts = async (req, res) => {
       return res.status(500).json({ error: '数据库连接失败，请稍后重试' });
     }
 
-    const { type, id, username, email, role, status, bio } = req.body;
+    const { type, id, username, email, role, status, bio, online: onlineFilter } = req.body;
     const currentUserId = req.user.id;
 
     const currentUser = await query(
@@ -660,18 +660,45 @@ const manageAccounts = async (req, res) => {
       case 'query': {
         const { page = 1, page_size = 12 } = req.body;
         const offset = (page - 1) * page_size;
-        
-        const countResult = await get('SELECT COUNT(*) as total FROM users');
+        const onlineIds = await getOnlineUserIds();
+
+        const filters = [];
+        const filterParams = [];
+
+        if (status === 'enabled' || status === 'disabled') {
+          filters.push('status = ?');
+          filterParams.push(status);
+        }
+
+        if (onlineFilter === 'online' || onlineFilter === 'offline') {
+          const ids = Array.from(onlineIds);
+          if (ids.length === 0) {
+            if (onlineFilter === 'online') {
+              filters.push('0 = 1');
+            }
+          } else {
+            const placeholders = ids.map(() => '?').join(', ');
+            filters.push(`id ${onlineFilter === 'online' ? 'IN' : 'NOT IN'} (${placeholders})`);
+            filterParams.push(...ids);
+          }
+        }
+
+        const whereClause = filters.length > 0 ? ` WHERE ${filters.join(' AND ')}` : '';
+
+        const countResult = await get(
+          `SELECT COUNT(*) as total FROM users${whereClause}`,
+          filterParams
+        );
         
         const users = await query(
-          "SELECT id, username, account, email, role, avatar_url, status, bio, strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime') as created_at FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?",
-          [page_size, offset]
+          `SELECT id, username, account, email, role, avatar_url, status, bio, strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime') as created_at FROM users${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+          [...filterParams, page_size, offset]
         );
         
         const usersWithPermissions = await Promise.all(
           users.map(async (user) => {
             const permissions = await getUserPermissions(user.id, user.role);
-            return { ...user, permissions };
+            return { ...user, online: onlineIds.has(user.id), permissions };
           })
         );
         
